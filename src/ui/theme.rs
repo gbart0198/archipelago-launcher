@@ -236,3 +236,33 @@ pub static ICON_RESET: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M3.5 8A4.8 4.8 0 1 0 5 4.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><path d="M3 2.5V5.3H5.8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
+
+pub static ICON_WEIGHTS: Icon = Icon {
+    name: "ap-weights",
+    view: 16.0,
+    body: r#"<path d="M2.5 12.5H13.5M4 12.5V8.5M8 12.5V4.5M12 12.5V6.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#,
+};
+
+pub static ICON_PLAY: Icon = Icon {
+    name: "ap-play",
+    view: 16.0,
+    body: r#"<path d="M4.5 3.2L12.8 8L4.5 12.8V3.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>"#,
+};
+
+pub static ICON_STOP: Icon = Icon {
+    name: "ap-stop",
+    view: 16.0,
+    body: r#"<rect x="3.5" y="3.5" width="9" height="9" rx="1.4" stroke="currentColor" stroke-width="1.35"/>"#,
+};
+
+pub static ICON_FOLDER: Icon = Icon {
+    name: "ap-folder",
+    view: 16.0,
+    body: r#"<path d="M2 4.2C2 3.5 2.5 3 3.2 3H6.2L7.6 4.6H12.8C13.5 4.6 14 5.1 14 5.8V11.8C14 12.5 13.5 13 12.8 13H3.2C2.5 13 2 12.5 2 11.8V4.2Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>"#,
+};
+
+pub static ICON_SERVER: Icon = Icon {
+    name: "ap-server",
+    view: 16.0,
+    body: r#"<rect x="2.2" y="2.8" width="11.6" height="4.2" rx="1.2" stroke="currentColor" stroke-width="1.3"/><rect x="2.2" y="9" width="11.6" height="4.2" rx="1.2" stroke="currentColor" stroke-width="1.3"/><circle cx="4.8" cy="4.9" r="0.8" fill="currentColor"/><circle cx="4.8" cy="11.1" r="0.8" fill="currentColor"/>"#,
+};

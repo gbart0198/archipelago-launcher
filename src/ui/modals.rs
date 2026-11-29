@@ -14,6 +14,12 @@ pub fn build_modals(s: &LauncherState, k: &Kit, ap: &ApColors, layer: &mut Vec<E
         Some(ModalKind::OptionCollectionEditor) => {
             crate::ui::options_editor::build_collection_editor_modal(s, k, ap, layer);
         }
+        Some(ModalKind::OptionWeightsEditor) => {
+            crate::ui::options_editor::build_weights_editor_modal(s, k, ap, layer);
+        }
+        Some(ModalKind::YamlValidation) => {
+            crate::ui::options_editor::build_yaml_validation_modal(s, k, ap, layer);
+        }
         None => {}
     }
 }

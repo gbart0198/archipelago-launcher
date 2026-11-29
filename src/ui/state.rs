@@ -1,7 +1,8 @@
 //! Application state, filtering, type-anywhere search, background sync, toasts, and actions.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 
 use rune::{
@@ -20,14 +21,19 @@ use crate::ap::discovery::{
     DetectedInstall, check_handler_reset_needed, scan_installations,
 };
 use crate::ap::fingerprint::compute_fingerprint;
+use crate::ap::generate::{
+    GenerateConfig, GenerateEvent, OutputZipEntry, YamlRollResult, list_output_zips,
+    multiserver_component_entry, run_yaml_validation_roll, spawn_generate_job,
+};
 use crate::ap::launch::{
     NativeAction, classify_native_action, create_desktop_shortcut, ensure_host_yaml_path,
-    launch_component, launch_unidentified_file_fallback,
+    launch_component, launch_unidentified_file_fallback, open_path_os,
 };
 use crate::ap::options::{
     GameOptionsSchema, OptionKind, OptionValue, OptionsDocument, OptionsSchemaCache,
-    apply_preset, demo_options_schema, list_player_yamls, load_options_schema, parse_player_yaml,
-    safe_yaml_filename, save_player_yaml_file, serialize_player_yaml,
+    ValidationIssue, apply_preset, demo_options_schema, list_player_yamls, load_options_schema,
+    parse_player_yaml, parse_single_value_from_key, safe_yaml_filename, save_player_yaml_file,
+    serialize_player_yaml, validate_options_document,
 };
 use crate::ap::persistence::{
     FilterCategory, LauncherConfig, default_state_file, load_launcher_config,
@@ -44,6 +50,7 @@ use crate::ui::theme::{AP_ICON_PNG, DISCORD_ICON_PNG};
 pub enum AppView {
     Launcher,
     OptionsEditor,
+    GenerateHost,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,12 +224,94 @@ pub struct ToastItem {
     pub due: f64,
 }
 
+#[derive(Clone, Debug)]
+pub struct WeightsEditorState {
+    pub option_name: String,
+    pub display_name: String,
+    pub doc: String,
+    pub kind: OptionKind,
+    /// Map of YAML key -> non-negative weight.
+    pub entries: BTreeMap<String, u64>,
+    /// Optional human-readable label per key (e.g. Choice display labels).
+    pub labels: BTreeMap<String, String>,
+    /// Quick-add candidates `(key, label)` for one-click adding.
+    pub quick_keys: Vec<(String, String)>,
+    /// Whether the user can type custom keys (Range, NamedRange, TextChoice, FreeText).
+    pub allow_custom_key: bool,
+    pub custom_input: TextEdit,
+    pub validation_error: Option<String>,
+}
+
+impl WeightsEditorState {
+    pub fn total_weight(&self) -> u64 {
+        self.entries.values().sum()
+    }
+
+    pub fn label_for(&self, key: &str) -> String {
+        self.labels
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| key.to_owned())
+    }
+}
+
+#[derive(Default)]
+pub struct YamlValidationState {
+    pub issues: Vec<ValidationIssue>,
+    pub roll_running: bool,
+    pub roll_result: Option<YamlRollResult>,
+    pub roll_rx: Option<mpsc::Receiver<YamlRollResult>>,
+}
+
+pub struct GenerateHostState {
+    pub player_yamls: Vec<PathBuf>,
+    pub selected_yamls: BTreeSet<PathBuf>,
+    pub seed_edit: TextEdit,
+    /// 0 = None, 1 = Settings Only, 2 = Playthrough, 3 = Full.
+    pub spoiler: u8,
+    pub spoiler_open: bool,
+    pub race: bool,
+    pub skip_prog_balancing: bool,
+    pub running: bool,
+    pub log_lines: Vec<String>,
+    pub last_success: Option<bool>,
+    pub last_error: Option<String>,
+    pub last_output_zip: Option<PathBuf>,
+    pub output_zips: Vec<OutputZipEntry>,
+    pub gen_rx: Option<mpsc::Receiver<GenerateEvent>>,
+    pub cancel_flag: Option<Arc<AtomicBool>>,
+}
+
+impl Default for GenerateHostState {
+    fn default() -> Self {
+        Self {
+            player_yamls: Vec::new(),
+            selected_yamls: BTreeSet::new(),
+            seed_edit: TextEdit::new(""),
+            spoiler: 3,
+            spoiler_open: false,
+            race: false,
+            skip_prog_balancing: false,
+            running: false,
+            log_lines: Vec::new(),
+            last_success: None,
+            last_error: None,
+            last_output_zip: None,
+            output_zips: Vec::new(),
+            gen_rx: None,
+            cancel_flag: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ModalKind {
     FailedWorldLoads,
     UriChooser(UriResolution),
     InstallManager,
     OptionCollectionEditor,
+    OptionWeightsEditor,
+    YamlValidation,
 }
 
 #[derive(Clone, Debug)]
@@ -269,6 +358,9 @@ pub struct LauncherState {
     pub active_view: AppView,
     pub options_editor: OptionsEditorState,
     pub collection_editor: Option<CollectionEditorState>,
+    pub weights_editor: Option<WeightsEditorState>,
+    pub yaml_validation: YamlValidationState,
+    pub generate_host: GenerateHostState,
 
     pub sync_status: SyncStatus,
     pub indexed_at_unix: Option<u64>,
@@ -406,6 +498,9 @@ impl LauncherState {
             active_view,
             options_editor: OptionsEditorState::default(),
             collection_editor: None,
+            weights_editor: None,
+            yaml_validation: YamlValidationState::default(),
+            generate_host: GenerateHostState::default(),
             sync_status,
             indexed_at_unix,
             sync_rx: None,
@@ -518,6 +613,9 @@ impl LauncherState {
                 ..OptionsEditorState::default()
             },
             collection_editor: None,
+            weights_editor: None,
+            yaml_validation: YamlValidationState::default(),
+            generate_host: GenerateHostState::default(),
             sync_status: SyncStatus::Idle,
             indexed_at_unix: Some(1_732_800_000),
             sync_rx: None,
@@ -756,6 +854,10 @@ impl LauncherState {
         if self.active_view != AppView::Launcher {
             if ev.key == Key::Escape {
                 if self.options_editor.open_select.take().is_some() {
+                    return true;
+                }
+                if self.generate_host.spoiler_open {
+                    self.generate_host.spoiler_open = false;
                     return true;
                 }
             }
@@ -1312,6 +1414,76 @@ impl LauncherState {
             changed = true;
         }
 
+        // Drain single-YAML test roll validation result
+        let mut roll_done = None;
+        if let Some(ref rx) = self.yaml_validation.roll_rx {
+            if let Ok(res) = rx.try_recv() {
+                roll_done = Some(res);
+            }
+        }
+        if let Some(res) = roll_done {
+            self.yaml_validation.roll_running = false;
+            self.yaml_validation.roll_rx = None;
+            let ok = res.success;
+            let summary = res.summary.clone();
+            self.yaml_validation.roll_result = Some(res);
+            self.push_toast(
+                if ok { ToastKind::Success } else { ToastKind::Error },
+                if ok { "YAML test roll passed" } else { "YAML test roll failed" },
+                Some(summary),
+                tx,
+            );
+            changed = true;
+        }
+
+        // Drain live Generate & Host events
+        let mut gen_events = Vec::new();
+        if let Some(ref rx) = self.generate_host.gen_rx {
+            while let Ok(ev) = rx.try_recv() {
+                gen_events.push(ev);
+            }
+        }
+        for ev in gen_events {
+            changed = true;
+            match ev {
+                GenerateEvent::Line(line) => {
+                    self.generate_host.log_lines.push(line);
+                    if self.generate_host.log_lines.len() > 2000 {
+                        let excess = self.generate_host.log_lines.len() - 2000;
+                        self.generate_host.log_lines.drain(..excess);
+                    }
+                }
+                GenerateEvent::Finished {
+                    success,
+                    exit_code: _,
+                    output_zip,
+                    error,
+                } => {
+                    self.generate_host.running = false;
+                    self.generate_host.gen_rx = None;
+                    self.generate_host.cancel_flag = None;
+                    self.generate_host.last_success = Some(success);
+                    self.generate_host.last_error = error.clone();
+                    self.generate_host.last_output_zip = output_zip.clone();
+                    self.refresh_generate_host_files();
+                    if success {
+                        let detail = output_zip
+                            .as_ref()
+                            .map(|p| file_display_name(p))
+                            .or_else(|| Some("Generation completed.".to_owned()));
+                        self.push_toast(ToastKind::Success, "Multiworld generated", detail, tx);
+                    } else {
+                        self.push_toast(
+                            ToastKind::Error,
+                            "Generation failed",
+                            error,
+                            tx,
+                        );
+                    }
+                }
+            }
+        }
+
         let before = self.toasts.len();
         self.toasts.retain(|t| t.due > now + 1e-3);
         if self.toasts.len() != before {
@@ -1865,6 +2037,690 @@ impl LauncherState {
     pub fn collection_cancel(&mut self) {
         self.collection_editor = None;
         self.open_modal = None;
+    }
+
+    // ── Weighted Options Editor actions ──────────────────────────────────────
+
+    pub fn open_weights_editor(&mut self, option_name: &str) {
+        let Some(game) = self.options_editor.current_game_schema().cloned() else {
+            return;
+        };
+        let Some(opt) = game.find_option(option_name).cloned() else {
+            return;
+        };
+        if !opt.kind.supports_weights() {
+            return;
+        }
+
+        let entry = self
+            .options_editor
+            .document
+            .as_ref()
+            .and_then(|d| d.values.get(option_name))
+            .cloned()
+            .unwrap_or_else(|| opt.default_entry());
+
+        let mut labels = BTreeMap::new();
+        let mut quick_keys: Vec<(String, String)> = Vec::new();
+        let mut allow_custom_key = false;
+        let mut entries = BTreeMap::new();
+
+        match &opt.kind {
+            OptionKind::Toggle { .. } => {
+                labels.insert("true".into(), "Enabled (true)".into());
+                labels.insert("false".into(), "Disabled (false)".into());
+                quick_keys.push(("true".into(), "Enabled (true)".into()));
+                quick_keys.push(("false".into(), "Disabled (false)".into()));
+                if let OptionValue::Weighted(map) = &entry.value {
+                    entries = map.clone();
+                } else {
+                    let cur_bool = matches!(entry.value, OptionValue::Bool(true));
+                    entries.insert("true".into(), if cur_bool { 50 } else { 0 });
+                    entries.insert("false".into(), if cur_bool { 0 } else { 50 });
+                }
+            }
+            OptionKind::Choice { choices, .. } => {
+                for c in choices {
+                    labels.insert(c.key.clone(), c.label.clone());
+                    quick_keys.push((c.key.clone(), c.label.clone()));
+                }
+                if opt.can_randomize {
+                    labels.insert("random".into(), "Random".into());
+                    quick_keys.push(("random".into(), "Random".into()));
+                }
+                if let OptionValue::Weighted(map) = &entry.value {
+                    entries = map.clone();
+                    // Also show any missing known choices with 0 so users can slide them up easily
+                    for c in choices {
+                        entries.entry(c.key.clone()).or_insert(0);
+                    }
+                } else {
+                    let active_key = entry.value.to_weight_key().unwrap_or_default();
+                    for c in choices {
+                        let w = if c.key == active_key { 50 } else { 0 };
+                        entries.insert(c.key.clone(), w);
+                    }
+                    if entries.is_empty() && !active_key.is_empty() {
+                        entries.insert(active_key, 50);
+                    }
+                }
+            }
+            OptionKind::TextChoice { choices, .. } => {
+                allow_custom_key = true;
+                for c in choices {
+                    labels.insert(c.key.clone(), c.label.clone());
+                    quick_keys.push((c.key.clone(), c.label.clone()));
+                }
+                if opt.can_randomize {
+                    labels.insert("random".into(), "Random".into());
+                    quick_keys.push(("random".into(), "Random".into()));
+                }
+                if let OptionValue::Weighted(map) = &entry.value {
+                    entries = map.clone();
+                } else {
+                    let active_key = entry.value.to_weight_key().unwrap_or_default();
+                    if !active_key.is_empty() {
+                        entries.insert(active_key.clone(), 50);
+                    }
+                    for c in choices {
+                        entries.entry(c.key.clone()).or_insert(0);
+                    }
+                }
+            }
+            OptionKind::Range {
+                range_start,
+                range_end,
+                default,
+            } => {
+                allow_custom_key = true;
+                quick_keys.push((range_start.to_string(), format!("Min ({range_start})")));
+                quick_keys.push((default.to_string(), format!("Default ({default})")));
+                quick_keys.push((range_end.to_string(), format!("Max ({range_end})")));
+                if opt.can_randomize {
+                    quick_keys.push(("random".into(), "random".into()));
+                    quick_keys.push(("random-low".into(), "random-low".into()));
+                    quick_keys.push(("random-high".into(), "random-high".into()));
+                }
+                if let OptionValue::Weighted(map) = &entry.value {
+                    entries = map.clone();
+                } else if let Some(k) = entry.value.to_weight_key() {
+                    entries.insert(k, 50);
+                }
+            }
+            OptionKind::NamedRange {
+                range_start,
+                range_end,
+                special_range_names,
+                ..
+            } => {
+                allow_custom_key = true;
+                for (sk, sv) in special_range_names {
+                    let lbl = format!("{sk} ({sv})");
+                    labels.insert(sk.clone(), lbl.clone());
+                    quick_keys.push((sk.clone(), lbl));
+                }
+                quick_keys.push((range_start.to_string(), format!("Min ({range_start})")));
+                quick_keys.push((range_end.to_string(), format!("Max ({range_end})")));
+                if opt.can_randomize {
+                    quick_keys.push(("random".into(), "random".into()));
+                    quick_keys.push(("random-low".into(), "random-low".into()));
+                    quick_keys.push(("random-high".into(), "random-high".into()));
+                }
+                if let OptionValue::Weighted(map) = &entry.value {
+                    entries = map.clone();
+                } else {
+                    if let Some(k) = entry.value.to_weight_key() {
+                        entries.insert(k, 50);
+                    }
+                    for sk in special_range_names.keys() {
+                        entries.entry(sk.clone()).or_insert(0);
+                    }
+                }
+            }
+            OptionKind::FreeText { .. } => {
+                allow_custom_key = true;
+                if let OptionValue::Weighted(map) = &entry.value {
+                    entries = map.clone();
+                } else if let Some(k) = entry.value.to_weight_key() {
+                    if !k.is_empty() {
+                        entries.insert(k, 50);
+                    }
+                }
+            }
+            _ => return,
+        }
+
+        self.weights_editor = Some(WeightsEditorState {
+            option_name: opt.name,
+            display_name: opt.display_name,
+            doc: opt.doc,
+            kind: opt.kind,
+            entries,
+            labels,
+            quick_keys,
+            allow_custom_key,
+            custom_input: TextEdit::new(""),
+            validation_error: None,
+        });
+        self.options_editor.open_select = None;
+        self.open_modal = Some(ModalKind::OptionWeightsEditor);
+    }
+
+    pub fn weights_set(&mut self, key: &str, weight: u64) {
+        if let Some(ref mut we) = self.weights_editor {
+            we.entries.insert(key.to_owned(), weight.min(1000));
+            we.validation_error = None;
+        }
+    }
+
+    pub fn weights_adjust(&mut self, key: &str, delta: i64) {
+        if let Some(ref mut we) = self.weights_editor {
+            let cur = we.entries.get(key).copied().unwrap_or(0) as i64;
+            let next = (cur + delta).clamp(0, 1000) as u64;
+            we.entries.insert(key.to_owned(), next);
+            we.validation_error = None;
+        }
+    }
+
+    pub fn weights_add_key(&mut self, candidate: Option<String>) {
+        let Some(ref mut we) = self.weights_editor else {
+            return;
+        };
+        let raw = candidate.unwrap_or_else(|| we.custom_input.text.clone());
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            we.validation_error = Some("Enter a value or key to add.".to_owned());
+            return;
+        }
+
+        // Validate range bounds for Range / NamedRange custom inputs
+        let lower = trimmed.to_ascii_lowercase();
+        let is_random_expr = lower == "random" || lower.starts_with("random-");
+        match &we.kind {
+            OptionKind::Range {
+                range_start,
+                range_end,
+                ..
+            } if !is_random_expr && !matches!(lower.as_str(), "low" | "high") => {
+                match trimmed.parse::<i64>() {
+                    Ok(v) if v >= *range_start && v <= *range_end => {}
+                    Ok(v) => {
+                        we.validation_error = Some(format!(
+                            "Value {v} must be between {range_start} and {range_end}."
+                        ));
+                        return;
+                    }
+                    Err(_) => {
+                        we.validation_error = Some(format!(
+                            "Enter an integer between {range_start} and {range_end}, or 'random'."
+                        ));
+                        return;
+                    }
+                }
+            }
+            OptionKind::NamedRange {
+                range_start,
+                range_end,
+                special_range_names,
+                ..
+            } if !is_random_expr && !matches!(lower.as_str(), "low" | "high") => {
+                let is_special = special_range_names
+                    .keys()
+                    .any(|sk| sk.eq_ignore_ascii_case(trimmed));
+                if !is_special {
+                    match trimmed.parse::<i64>() {
+                        Ok(v) if v >= *range_start && v <= *range_end => {}
+                        Ok(v) => {
+                            we.validation_error = Some(format!(
+                                "Value {v} must be between {range_start} and {range_end}."
+                            ));
+                            return;
+                        }
+                        Err(_) => {
+                            we.validation_error = Some(format!(
+                                "Enter a named preset, integer ({range_start}..={range_end}), or 'random'."
+                            ));
+                            return;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        let entry = we.entries.entry(trimmed.to_owned()).or_insert(0);
+        if *entry == 0 {
+            *entry = 50;
+        }
+        we.custom_input.clear();
+        we.validation_error = None;
+    }
+
+    pub fn weights_remove_key(&mut self, key: &str) {
+        if let Some(ref mut we) = self.weights_editor {
+            we.entries.remove(key);
+            we.validation_error = None;
+        }
+    }
+
+    pub fn weights_equalize(&mut self) {
+        if let Some(ref mut we) = self.weights_editor {
+            let has_positive = we.entries.values().any(|&w| w > 0);
+            for w in we.entries.values_mut() {
+                if !has_positive || *w > 0 {
+                    *w = 50;
+                }
+            }
+            we.validation_error = None;
+        }
+    }
+
+    pub fn weights_clear_zeros(&mut self) {
+        if let Some(ref mut we) = self.weights_editor {
+            we.entries.retain(|_, w| *w > 0);
+            we.validation_error = None;
+        }
+    }
+
+    pub fn weights_convert_to_single(&mut self, tx: &mut Tx) {
+        let Some(we) = self.weights_editor.take() else {
+            self.open_modal = None;
+            return;
+        };
+        let best_key = we
+            .entries
+            .iter()
+            .max_by_key(|(_, w)| **w)
+            .map(|(k, _)| k.clone());
+        let opt_schema = self
+            .options_editor
+            .current_game_schema()
+            .and_then(|g| g.find_option(&we.option_name))
+            .cloned();
+        if let (Some(key), Some(opt), Some(doc)) =
+            (best_key, opt_schema, self.options_editor.document.as_mut())
+        {
+            let val = parse_single_value_from_key(&opt, &key);
+            doc.set_value(&we.option_name, val);
+            if matches!(opt.kind, OptionKind::FreeText { .. } | OptionKind::TextChoice { .. }) {
+                self.options_editor
+                    .option_text_edits
+                    .insert(we.option_name.clone(), TextEdit::new(&key));
+            }
+            self.push_toast(
+                ToastKind::Info,
+                format!("Converted {} to single value", we.display_name),
+                Some(key),
+                tx,
+            );
+        }
+        self.open_modal = None;
+    }
+
+    pub fn weights_apply(&mut self) {
+        let Some(ref mut we) = self.weights_editor else {
+            self.open_modal = None;
+            return;
+        };
+        let total: u64 = we.entries.values().sum();
+        if total == 0 {
+            we.validation_error =
+                Some("Total weight must be greater than 0 before applying.".to_owned());
+            return;
+        }
+        let we = self.weights_editor.take().unwrap();
+        let positive_entries: BTreeMap<String, u64> = we
+            .entries
+            .into_iter()
+            .filter(|(_, w)| *w > 0)
+            .collect();
+
+        if positive_entries.len() == 1 {
+            // Single positive entry: unwrap to a clean single value if not a random-* key
+            let (only_key, _) = positive_entries.iter().next().unwrap();
+            let lower = only_key.to_ascii_lowercase();
+            let opt_schema = self
+                .options_editor
+                .current_game_schema()
+                .and_then(|g| g.find_option(&we.option_name))
+                .cloned();
+            if let (Some(opt), Some(doc)) = (opt_schema, self.options_editor.document.as_mut()) {
+                if lower == "random" && opt.can_randomize {
+                    doc.set_random(&we.option_name, true);
+                } else {
+                    let val = parse_single_value_from_key(&opt, only_key);
+                    doc.set_value(&we.option_name, val);
+                }
+            }
+        } else if let Some(ref mut doc) = self.options_editor.document {
+            doc.set_value(&we.option_name, OptionValue::Weighted(positive_entries));
+        }
+        self.open_modal = None;
+    }
+
+    pub fn weights_cancel(&mut self) {
+        self.weights_editor = None;
+        self.open_modal = None;
+    }
+
+    // ── Pre-submit YAML Validation actions ───────────────────────────────────
+
+    pub fn open_yaml_validation(&mut self, tx: &mut Tx) {
+        let Some(game) = self.options_editor.current_game_schema().cloned() else {
+            self.push_toast(
+                ToastKind::Warning,
+                "No game selected",
+                Some("Select a game in the Options Editor first.".into()),
+                tx,
+            );
+            return;
+        };
+        let Some(doc) = self.options_editor.document.as_ref() else {
+            return;
+        };
+        let issues = validate_options_document(doc, &game);
+        self.yaml_validation.issues = issues;
+        self.yaml_validation.roll_result = None;
+        self.options_editor.open_select = None;
+        self.open_modal = Some(ModalKind::YamlValidation);
+    }
+
+    pub fn start_yaml_test_roll(&mut self, tx: &mut Tx) {
+        if self.yaml_validation.roll_running {
+            return;
+        }
+        let yaml_content = match self.generate_current_yaml() {
+            Ok(y) => y,
+            Err(e) => {
+                self.push_toast(ToastKind::Error, "Cannot test roll YAML", Some(e), tx);
+                return;
+            }
+        };
+        let player_name = self
+            .options_editor
+            .document
+            .as_ref()
+            .map(|d| d.player_name.clone())
+            .unwrap_or_else(|| "Player".to_owned());
+
+        if self.disable_process_spawn {
+            let res = YamlRollResult {
+                success: true,
+                exit_code: Some(0),
+                summary: "Test roll succeeded (simulated in test mode).".to_owned(),
+                log: format!("Simulated Generate --skip_output for {player_name}."),
+            };
+            self.yaml_validation.roll_result = Some(res);
+            self.test_launched
+                .push(("ValidateYAML".to_owned(), vec![player_name]));
+            return;
+        }
+
+        let Some(install) = self.ap_install.clone() else {
+            self.push_toast(
+                ToastKind::Error,
+                "No Archipelago installation found",
+                Some("Configure an Archipelago installation to run a live test roll.".into()),
+                tx,
+            );
+            return;
+        };
+
+        let (res_tx, res_rx) = mpsc::channel();
+        self.yaml_validation.roll_running = true;
+        self.yaml_validation.roll_result = None;
+        self.yaml_validation.roll_rx = Some(res_rx);
+        let waker = self.waker.clone();
+
+        std::thread::spawn(move || {
+            let result = run_yaml_validation_roll(&install, &player_name, &yaml_content);
+            let _ = res_tx.send(result);
+            if let Some(ref w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn close_yaml_validation(&mut self) {
+        self.open_modal = None;
+    }
+
+    // ── Generate & Host screen actions ───────────────────────────────────────
+
+    pub fn open_generate_host(&mut self, tx: &mut Tx) {
+        self.active_view = AppView::GenerateHost;
+        self.context_menu = None;
+        self.options_editor.open_select = None;
+        self.refresh_generate_host_files();
+        // Default-select all player YAMLs if nothing is selected yet
+        if self.generate_host.selected_yamls.is_empty()
+            && !self.generate_host.player_yamls.is_empty()
+        {
+            for p in &self.generate_host.player_yamls {
+                self.generate_host.selected_yamls.insert(p.clone());
+            }
+        }
+        tx.instant();
+    }
+
+    pub fn refresh_generate_host_files(&mut self) {
+        let Some(ref install) = self.ap_install else {
+            self.generate_host.player_yamls.clear();
+            self.generate_host.output_zips.clear();
+            return;
+        };
+        let yamls = list_player_yamls(&install.user_path);
+        let valid_set: BTreeSet<PathBuf> = yamls.iter().cloned().collect();
+        self.generate_host
+            .selected_yamls
+            .retain(|p| valid_set.contains(p));
+        self.generate_host.player_yamls = yamls;
+        self.generate_host.output_zips = list_output_zips(&install.user_path);
+    }
+
+    pub fn toggle_generate_yaml(&mut self, path: &Path) {
+        if self.generate_host.selected_yamls.contains(path) {
+            self.generate_host.selected_yamls.remove(path);
+        } else {
+            self.generate_host.selected_yamls.insert(path.to_path_buf());
+        }
+    }
+
+    pub fn select_all_generate_yamls(&mut self) {
+        for p in &self.generate_host.player_yamls {
+            self.generate_host.selected_yamls.insert(p.clone());
+        }
+    }
+
+    pub fn clear_generate_yamls(&mut self) {
+        self.generate_host.selected_yamls.clear();
+    }
+
+    pub fn start_generate(&mut self, tx: &mut Tx) {
+        if self.generate_host.running {
+            return;
+        }
+        let selected: Vec<PathBuf> = self
+            .generate_host
+            .player_yamls
+            .iter()
+            .filter(|p| self.generate_host.selected_yamls.contains(*p))
+            .cloned()
+            .collect();
+        if selected.is_empty() {
+            self.push_toast(
+                ToastKind::Warning,
+                "No player YAMLs selected",
+                Some("Check at least one YAML file in Players/ before generating.".into()),
+                tx,
+            );
+            return;
+        }
+
+        let cfg = GenerateConfig {
+            selected_yamls: selected,
+            seed: self.generate_host.seed_edit.text.trim().to_owned(),
+            spoiler: self.generate_host.spoiler,
+            race: self.generate_host.race,
+            skip_prog_balancing: self.generate_host.skip_prog_balancing,
+        };
+
+        self.generate_host.log_lines.clear();
+        self.generate_host.last_success = None;
+        self.generate_host.last_error = None;
+        self.generate_host.last_output_zip = None;
+
+        if self.disable_process_spawn {
+            let fake_zip = self
+                .ap_install
+                .as_ref()
+                .map(|i| i.user_path.join("output").join("AP_123456.zip"))
+                .unwrap_or_else(|| PathBuf::from("AP_123456.zip"));
+            self.generate_host.log_lines.push(format!(
+                "Simulated generation for {} player YAML(s) (spoiler={}, race={}).",
+                cfg.selected_yamls.len(),
+                cfg.spoiler,
+                cfg.race
+            ));
+            self.generate_host.last_success = Some(true);
+            self.generate_host.last_output_zip = Some(fake_zip.clone());
+            self.test_launched.push((
+                "GenerateHost".to_owned(),
+                vec![format!("count={}", cfg.selected_yamls.len())],
+            ));
+            self.push_toast(
+                ToastKind::Success,
+                "Multiworld generated",
+                Some(file_display_name(&fake_zip)),
+                tx,
+            );
+            return;
+        }
+
+        let Some(install) = self.ap_install.clone() else {
+            self.push_toast(
+                ToastKind::Error,
+                "No Archipelago installation found",
+                Some("Configure an Archipelago installation to generate multiworlds.".into()),
+                tx,
+            );
+            return;
+        };
+
+        let (gen_tx, gen_rx) = mpsc::channel();
+        match spawn_generate_job(install, cfg, gen_tx, self.waker.clone()) {
+            Ok(cancel_flag) => {
+                self.generate_host.running = true;
+                self.generate_host.gen_rx = Some(gen_rx);
+                self.generate_host.cancel_flag = Some(cancel_flag);
+                self.generate_host
+                    .log_lines
+                    .push("Starting Archipelago Generate...".to_owned());
+            }
+            Err(e) => {
+                self.generate_host.last_success = Some(false);
+                self.generate_host.last_error = Some(e.clone());
+                self.push_toast(ToastKind::Error, "Could not start Generate", Some(e), tx);
+            }
+        }
+    }
+
+    pub fn cancel_generate(&mut self) {
+        if let Some(ref flag) = self.generate_host.cancel_flag {
+            flag.store(true, Ordering::Relaxed);
+            self.generate_host
+                .log_lines
+                .push("Cancelling generation...".to_owned());
+        }
+    }
+
+    pub fn host_zip_locally(&mut self, zip_path: PathBuf, tx: &mut Tx) {
+        let zip_arg = zip_path.to_string_lossy().into_owned();
+        if self.disable_process_spawn {
+            self.test_launched
+                .push(("Host".to_owned(), vec![zip_arg.clone()]));
+            self.push_toast(
+                ToastKind::Info,
+                "Hosting multiworld...",
+                Some(file_display_name(&zip_path)),
+                tx,
+            );
+            return;
+        }
+        let Some(ref install) = self.ap_install else {
+            self.push_toast(ToastKind::Error, "No Archipelago installation found", None, tx);
+            return;
+        };
+        let host_comp = self
+            .components
+            .iter()
+            .find(|c| {
+                c.display_name == "Host"
+                    || c.script_name.as_deref() == Some("MultiServer")
+                    || c.frozen_name.as_deref() == Some("ArchipelagoServer")
+            })
+            .cloned()
+            .unwrap_or_else(multiserver_component_entry);
+
+        match launch_component(install, &host_comp, &[zip_arg]) {
+            Ok(outcome) => self.push_toast(
+                ToastKind::Success,
+                format!("Hosting {}", file_display_name(&zip_path)),
+                Some(outcome.toast_message),
+                tx,
+            ),
+            Err(e) => self.push_toast(ToastKind::Error, "Failed to start Host server", Some(e), tx),
+        }
+    }
+
+    pub fn open_output_folder(&mut self, tx: &mut Tx) {
+        let Some(ref install) = self.ap_install else {
+            return;
+        };
+        let out_dir = install.user_path.join("output");
+        let _ = std::fs::create_dir_all(&out_dir);
+        if self.disable_process_spawn {
+            self.test_launched.push((
+                "OpenOutputFolder".to_owned(),
+                vec![out_dir.to_string_lossy().into_owned()],
+            ));
+            return;
+        }
+        match open_path_os(&out_dir) {
+            Ok(()) => self.push_toast(
+                ToastKind::Info,
+                "Opened output folder",
+                Some(out_dir.display().to_string()),
+                tx,
+            ),
+            Err(e) => self.push_toast(ToastKind::Error, "Could not open output folder", Some(e), tx),
+        }
+    }
+
+    pub fn open_players_folder(&mut self, tx: &mut Tx) {
+        let Some(ref install) = self.ap_install else {
+            return;
+        };
+        let players_dir = install.user_path.join("Players");
+        let _ = std::fs::create_dir_all(&players_dir);
+        if self.disable_process_spawn {
+            self.test_launched.push((
+                "OpenPlayersFolder".to_owned(),
+                vec![players_dir.to_string_lossy().into_owned()],
+            ));
+            return;
+        }
+        match open_path_os(&players_dir) {
+            Ok(()) => self.push_toast(
+                ToastKind::Info,
+                "Opened Players folder",
+                Some(players_dir.display().to_string()),
+                tx,
+            ),
+            Err(e) => {
+                self.push_toast(ToastKind::Error, "Could not open Players folder", Some(e), tx)
+            }
+        }
     }
 }
 

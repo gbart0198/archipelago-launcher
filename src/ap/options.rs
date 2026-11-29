@@ -249,6 +249,21 @@ pub enum OptionKind {
     },
 }
 
+impl OptionKind {
+    /// Whether this option kind supports weighted distributions (`{option_a: 50, option_b: 50}`).
+    pub fn supports_weights(&self) -> bool {
+        matches!(
+            self,
+            OptionKind::Toggle { .. }
+                | OptionKind::Choice { .. }
+                | OptionKind::TextChoice { .. }
+                | OptionKind::Range { .. }
+                | OptionKind::NamedRange { .. }
+                | OptionKind::FreeText { .. }
+        )
+    }
+}
+
 impl OptionSchema {
     pub fn default_value(&self) -> OptionValue {
         match &self.kind {
@@ -294,7 +309,27 @@ pub enum OptionValue {
     Set(Vec<String>),
     List(Vec<String>),
     Counter(BTreeMap<String, i64>),
+    Weighted(BTreeMap<String, u64>),
     RawYaml(Value),
+}
+
+impl OptionValue {
+    pub fn is_weighted(&self) -> bool {
+        matches!(self, OptionValue::Weighted(_))
+    }
+
+    /// Converts a scalar value into its YAML key string for seeding a weights map.
+    pub fn to_weight_key(&self) -> Option<String> {
+        match self {
+            OptionValue::Bool(b) => Some(b.to_string()),
+            OptionValue::Int(i) => Some(i.to_string()),
+            OptionValue::NamedInt { value, name } => {
+                Some(name.clone().unwrap_or_else(|| value.to_string()))
+            }
+            OptionValue::String(s) => Some(s.clone()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -389,6 +424,278 @@ pub fn validate_player_name(name: &str) -> Result<(), &'static str> {
     } else {
         Ok(())
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValidationSeverity {
+    Error,
+    Warning,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidationIssue {
+    pub severity: ValidationSeverity,
+    pub option: Option<String>,
+    pub message: String,
+}
+
+/// Converts a single weight key string back into a typed `OptionValue` for the given schema.
+pub fn parse_single_value_from_key(opt: &OptionSchema, key: &str) -> OptionValue {
+    let raw = if key == "true" {
+        Value::Bool(true)
+    } else if key == "false" {
+        Value::Bool(false)
+    } else if let Ok(i) = key.parse::<i64>() {
+        Value::Number(i.into())
+    } else {
+        Value::String(key.to_owned())
+    };
+    parse_option_entry(opt, &raw).value
+}
+
+/// Runs fast static validation checks against an `OptionsDocument` before submission or generation.
+pub fn validate_options_document(
+    doc: &OptionsDocument,
+    game: &GameOptionsSchema,
+) -> Vec<ValidationIssue> {
+    let mut issues = Vec::new();
+
+    if let Err(msg) = validate_player_name(&doc.player_name) {
+        issues.push(ValidationIssue {
+            severity: ValidationSeverity::Error,
+            option: Some("name".to_owned()),
+            message: msg.to_owned(),
+        });
+    }
+
+    if doc.game.is_empty() || doc.game != game.game {
+        issues.push(ValidationIssue {
+            severity: ValidationSeverity::Error,
+            option: Some("game".to_owned()),
+            message: format!(
+                "Document game '{}' does not match selected game '{}'.",
+                doc.game, game.game
+            ),
+        });
+    }
+
+    for opt in game.all_options() {
+        let Some(entry) = doc.values.get(&opt.name) else {
+            continue;
+        };
+        if entry.is_random {
+            continue;
+        }
+        match &entry.value {
+            OptionValue::Weighted(map) => {
+                let total: u64 = map.values().sum();
+                if total == 0 {
+                    issues.push(ValidationIssue {
+                        severity: ValidationSeverity::Error,
+                        option: Some(opt.display_name.clone()),
+                        message: format!(
+                            "Weighted option '{}' has a total weight of 0; at least one entry must have weight > 0.",
+                            opt.name
+                        ),
+                    });
+                }
+                for (k, &w) in map {
+                    if w == 0 {
+                        continue;
+                    }
+                    let lower = k.trim().to_ascii_lowercase();
+                    if lower == "random" || lower.starts_with("random-") {
+                        continue;
+                    }
+                    match &opt.kind {
+                        OptionKind::Toggle { .. } => {
+                            if !matches!(
+                                lower.as_str(),
+                                "true" | "false" | "on" | "off" | "yes" | "no" | "1" | "0"
+                            ) {
+                                issues.push(ValidationIssue {
+                                    severity: ValidationSeverity::Error,
+                                    option: Some(opt.display_name.clone()),
+                                    message: format!(
+                                        "Invalid toggle weight key '{k}' (expected 'true' or 'false')."
+                                    ),
+                                });
+                            }
+                        }
+                        OptionKind::Choice { choices, .. } if !choices.is_empty() => {
+                            let valid = choices.iter().any(|c| {
+                                c.key.eq_ignore_ascii_case(k)
+                                    || c.label.eq_ignore_ascii_case(k)
+                                    || c.value.to_string() == *k
+                            });
+                            if !valid {
+                                issues.push(ValidationIssue {
+                                    severity: ValidationSeverity::Error,
+                                    option: Some(opt.display_name.clone()),
+                                    message: format!("Unknown choice weight key '{k}'."),
+                                });
+                            }
+                        }
+                        OptionKind::Range {
+                            range_start,
+                            range_end,
+                            ..
+                        } => {
+                            if !matches!(lower.as_str(), "low" | "high") {
+                                match k.trim().parse::<i64>() {
+                                    Ok(v) if v >= *range_start && v <= *range_end => {}
+                                    Ok(v) => issues.push(ValidationIssue {
+                                        severity: ValidationSeverity::Error,
+                                        option: Some(opt.display_name.clone()),
+                                        message: format!(
+                                            "Weight key {v} is outside allowed range {range_start}..={range_end}."
+                                        ),
+                                    }),
+                                    Err(_) => issues.push(ValidationIssue {
+                                        severity: ValidationSeverity::Error,
+                                        option: Some(opt.display_name.clone()),
+                                        message: format!(
+                                            "Weight key '{k}' is not a valid integer in {range_start}..={range_end}."
+                                        ),
+                                    }),
+                                }
+                            }
+                        }
+                        OptionKind::NamedRange {
+                            range_start,
+                            range_end,
+                            special_range_names,
+                            ..
+                        } => {
+                            let is_special = special_range_names
+                                .keys()
+                                .any(|sk| sk.eq_ignore_ascii_case(k));
+                            if !is_special && !matches!(lower.as_str(), "low" | "high") {
+                                match k.trim().parse::<i64>() {
+                                    Ok(v) if v >= *range_start && v <= *range_end => {}
+                                    Ok(v) => issues.push(ValidationIssue {
+                                        severity: ValidationSeverity::Error,
+                                        option: Some(opt.display_name.clone()),
+                                        message: format!(
+                                            "Weight key {v} is outside allowed range {range_start}..={range_end}."
+                                        ),
+                                    }),
+                                    Err(_) => issues.push(ValidationIssue {
+                                        severity: ValidationSeverity::Error,
+                                        option: Some(opt.display_name.clone()),
+                                        message: format!(
+                                            "Weight key '{k}' is not a known preset or integer in {range_start}..={range_end}."
+                                        ),
+                                    }),
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            OptionValue::Int(v) => {
+                if let OptionKind::Range {
+                    range_start,
+                    range_end,
+                    ..
+                } = &opt.kind
+                {
+                    if *v < *range_start || *v > *range_end {
+                        issues.push(ValidationIssue {
+                            severity: ValidationSeverity::Error,
+                            option: Some(opt.display_name.clone()),
+                            message: format!(
+                                "Value {v} is outside allowed range {range_start}..={range_end}."
+                            ),
+                        });
+                    }
+                }
+            }
+            OptionValue::NamedInt { value, .. } => {
+                if let OptionKind::NamedRange {
+                    range_start,
+                    range_end,
+                    special_range_names,
+                    ..
+                } = &opt.kind
+                {
+                    let in_special = special_range_names.values().any(|sv| sv == value);
+                    if !in_special && (*value < *range_start || *value > *range_end) {
+                        issues.push(ValidationIssue {
+                            severity: ValidationSeverity::Error,
+                            option: Some(opt.display_name.clone()),
+                            message: format!(
+                                "Value {value} is outside allowed range {range_start}..={range_end}."
+                            ),
+                        });
+                    }
+                }
+            }
+            OptionValue::String(s) => {
+                if let OptionKind::Choice { choices, .. } = &opt.kind {
+                    if !choices.is_empty() && !choices.iter().any(|c| c.key == *s) {
+                        issues.push(ValidationIssue {
+                            severity: ValidationSeverity::Error,
+                            option: Some(opt.display_name.clone()),
+                            message: format!("Value '{s}' is not one of the valid choices."),
+                        });
+                    }
+                }
+            }
+            OptionValue::Set(items) | OptionValue::List(items) => {
+                let valid_keys = game.resolve_valid_keys(opt);
+                if !valid_keys.is_empty() {
+                    for item in items {
+                        if !valid_keys.iter().any(|vk| vk == item) {
+                            issues.push(ValidationIssue {
+                                severity: ValidationSeverity::Warning,
+                                option: Some(opt.display_name.clone()),
+                                message: format!("'{item}' is not in the known valid keys list."),
+                            });
+                        }
+                    }
+                }
+            }
+            OptionValue::Counter(map) => {
+                let valid_keys = game.resolve_valid_keys(opt);
+                let (min, max) = match &opt.kind {
+                    OptionKind::OptionCounter { min, max, .. } => (*min, *max),
+                    _ => (None, None),
+                };
+                for (k, &v) in map {
+                    if !valid_keys.is_empty() && !valid_keys.iter().any(|vk| vk == k) {
+                        issues.push(ValidationIssue {
+                            severity: ValidationSeverity::Warning,
+                            option: Some(opt.display_name.clone()),
+                            message: format!("'{k}' is not in the known valid keys list."),
+                        });
+                    }
+                    if let Some(lo) = min {
+                        if v < lo {
+                            issues.push(ValidationIssue {
+                                severity: ValidationSeverity::Error,
+                                option: Some(opt.display_name.clone()),
+                                message: format!("Count {v} for '{k}' is below minimum {lo}."),
+                            });
+                        }
+                    }
+                    if let Some(hi) = max {
+                        if v > hi {
+                            issues.push(ValidationIssue {
+                                severity: ValidationSeverity::Error,
+                                option: Some(opt.display_name.clone()),
+                                message: format!("Count {v} for '{k}' exceeds maximum {hi}."),
+                            });
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    issues
 }
 
 /// Sanitizes a player name into a file-safe `.yaml` filename (matching `Utils.get_file_safe_name`).
@@ -670,25 +977,41 @@ fn option_value_to_yaml(val: &OptionValue) -> Value {
             }
             Value::Mapping(m)
         }
+        OptionValue::Weighted(map) => {
+            let mut m = Mapping::new();
+            for (k, w) in map {
+                let yaml_key = if k == "true" {
+                    Value::Bool(true)
+                } else if k == "false" {
+                    Value::Bool(false)
+                } else if let Ok(i) = k.parse::<i64>() {
+                    Value::Number(i.into())
+                } else {
+                    Value::String(k.clone())
+                };
+                m.insert(yaml_key, Value::Number((*w).into()));
+            }
+            Value::Mapping(m)
+        }
         OptionValue::RawYaml(v) => v.clone(),
     }
 }
 
 fn parse_option_entry(opt: &OptionSchema, raw: &Value) -> OptionEntryState {
-    // Check if value is a weighted mapping for scalar/choice/range options (from templates)
+    // Check if value is a weighted mapping for scalar/choice/range options (from templates or custom YAMLs)
     let effective = match (&opt.kind, raw) {
-        (
-            OptionKind::NamedRange { .. }
-            | OptionKind::Range { .. }
-            | OptionKind::Toggle { .. }
-            | OptionKind::TextChoice { .. }
-            | OptionKind::Choice { .. },
-            Value::Mapping(map),
-        ) => {
+        (kind, Value::Mapping(map)) if kind.supports_weights() => {
             if let Some(single_key) = single_positive_weight_key(map) {
                 Value::String(single_key)
+            } else if let Some(weights) = parse_weight_map(map) {
+                return OptionEntryState {
+                    value: OptionValue::Weighted(weights),
+                    is_random: false,
+                    random_raw: None,
+                    explicitly_present: true,
+                };
             } else {
-                // Multi-weight distribution: preserve losslessly as RawYaml
+                // Non-numeric or nested mapping: preserve losslessly as RawYaml
                 return OptionEntryState {
                     value: OptionValue::RawYaml(raw.clone()),
                     is_random: false,
@@ -947,6 +1270,38 @@ fn yaml_scalar_to_string(val: &Value) -> Option<String> {
         Value::Number(n) => Some(n.to_string()),
         _ => None,
     }
+}
+
+fn parse_weight_map(map: &Mapping) -> Option<BTreeMap<String, u64>> {
+    if map.is_empty() {
+        return None;
+    }
+    let mut out = BTreeMap::new();
+    for (k, v) in map {
+        let key = yaml_scalar_to_string(k)?;
+        let weight = match v {
+            Value::Number(n) => {
+                if let Some(u) = n.as_u64() {
+                    u
+                } else if let Some(i) = n.as_i64() {
+                    if i < 0 {
+                        return None;
+                    }
+                    i as u64
+                } else if let Some(f) = n.as_f64() {
+                    if f < 0.0 || !f.is_finite() {
+                        return None;
+                    }
+                    f.round() as u64
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+        out.insert(key, weight);
+    }
+    Some(out)
 }
 
 fn single_positive_weight_key(map: &Mapping) -> Option<String> {
@@ -1535,5 +1890,97 @@ A Link to the Past:
             .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_owned))
             .collect();
         assert_eq!(names, vec!["alpha.yml".to_owned(), "Zelda.yaml".to_owned()]);
+    }
+
+    #[test]
+    fn weighted_options_parse_and_roundtrip_cleanly() {
+        let schema = demo_options_schema();
+        let alttp = schema.find_game("A Link to the Past").unwrap();
+        let yaml = r#"
+name: WeightedHero
+game: A Link to the Past
+A Link to the Past:
+  mode:
+    open: 60
+    standard: 40
+  death_link:
+    true: 25
+    false: 75
+  crystals_needed_for_gt:
+    5: 50
+    7: 50
+"#;
+        let doc = parse_player_yaml(yaml, &schema).expect("weighted YAML should parse");
+        match &doc.values["mode"].value {
+            OptionValue::Weighted(map) => {
+                assert_eq!(map.get("open"), Some(&60));
+                assert_eq!(map.get("standard"), Some(&40));
+            }
+            other => panic!("expected Weighted mode, got {other:?}"),
+        }
+        match &doc.values["death_link"].value {
+            OptionValue::Weighted(map) => {
+                assert_eq!(map.get("true"), Some(&25));
+                assert_eq!(map.get("false"), Some(&75));
+            }
+            other => panic!("expected Weighted death_link, got {other:?}"),
+        }
+        match &doc.values["crystals_needed_for_gt"].value {
+            OptionValue::Weighted(map) => {
+                assert_eq!(map.get("5"), Some(&50));
+                assert_eq!(map.get("7"), Some(&50));
+            }
+            other => panic!("expected Weighted crystals_needed_for_gt, got {other:?}"),
+        }
+
+        let exported = serialize_player_yaml(&doc, alttp, "0.6.4").expect("should serialize");
+        let reparsed = parse_player_yaml(&exported, &schema).expect("should reparse");
+        assert_eq!(reparsed.values["mode"].value, doc.values["mode"].value);
+        assert_eq!(
+            reparsed.values["death_link"].value,
+            doc.values["death_link"].value
+        );
+        assert_eq!(
+            reparsed.values["crystals_needed_for_gt"].value,
+            doc.values["crystals_needed_for_gt"].value
+        );
+    }
+
+    #[test]
+    fn static_validation_catches_errors_and_warnings() {
+        let schema = demo_options_schema();
+        let alttp = schema.find_game("A Link to the Past").unwrap();
+        let mut doc = OptionsDocument::from_schema(alttp, "0.6.4");
+        doc.player_name = "Hero".into();
+        assert!(validate_options_document(&doc, alttp).is_empty());
+
+        // Empty name + zero-weight map + out-of-range weight + unknown local_items warning
+        doc.player_name.clear();
+        doc.set_value(
+            "mode",
+            OptionValue::Weighted(BTreeMap::from([("open".into(), 0), ("standard".into(), 0)])),
+        );
+        doc.set_value(
+            "crystals_needed_for_gt",
+            OptionValue::Weighted(BTreeMap::from([("99".into(), 50)])),
+        );
+        doc.set_value(
+            "local_items",
+            OptionValue::Set(vec!["NonExistentItem".into()]),
+        );
+
+        let issues = validate_options_document(&doc, alttp);
+        assert!(issues.iter().any(|i| {
+            i.severity == ValidationSeverity::Error && i.option.as_deref() == Some("name")
+        }));
+        assert!(issues.iter().any(|i| {
+            i.severity == ValidationSeverity::Error && i.message.contains("total weight of 0")
+        }));
+        assert!(issues.iter().any(|i| {
+            i.severity == ValidationSeverity::Error && i.message.contains("outside allowed range")
+        }));
+        assert!(issues.iter().any(|i| {
+            i.severity == ValidationSeverity::Warning && i.message.contains("NonExistentItem")
+        }));
     }
 }

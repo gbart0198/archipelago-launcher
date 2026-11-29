@@ -14,12 +14,14 @@ use rune_kit::{
 
 use crate::ap::persistence::FilterCategory;
 use crate::ui::cards::{build_context_menu_overlay, component_card_row};
+use crate::ui::generate_host::build_generate_host_view;
 use crate::ui::modals::build_modals;
 use crate::ui::options_editor::build_options_editor;
 use crate::ui::state::{AppView, LauncherState, ModalKind, SyncStatus, ToastKind};
 use crate::ui::theme::{
     ApColors, ICON_ADJUSTER, ICON_ALERT, ICON_ALL, ICON_CHECK_CIRCLE, ICON_CLIENT, ICON_DROP,
-    ICON_INFO, ICON_LAYERS, ICON_MISC, ICON_OPTIONS_EDITOR, ICON_REFRESH, ICON_TOOL, build_kit,
+    ICON_INFO, ICON_LAYERS, ICON_MISC, ICON_OPTIONS_EDITOR, ICON_REFRESH, ICON_SERVER, ICON_TOOL,
+    build_kit,
 };
 
 pub fn view(s: &LauncherState, cx: &mut Cx<LauncherState>) -> El {
@@ -31,6 +33,7 @@ pub fn view(s: &LauncherState, cx: &mut Cx<LauncherState>) -> El {
     let main_col = match s.active_view {
         AppView::Launcher => build_main_column(s, &k, &ap),
         AppView::OptionsEditor => build_options_editor(s, &k, &ap, &mut layer),
+        AppView::GenerateHost => build_generate_host_view(s, &k, &ap, &mut layer),
     };
 
     // Mount overlays (context menu, modals, drag-and-drop overlay, toasts)
@@ -252,6 +255,80 @@ fn build_sidebar(s: &LauncherState, k: &Kit, ap: &ApColors) -> El {
         options_nav_btn = k.interactive(options_nav_btn);
     }
 
+    let gen_selected = s.active_view == AppView::GenerateHost;
+    let mut gen_nav_btn = row()
+        .key("nav-generate-host")
+        .role("button")
+        .label("Generate & Host")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .h(34.0)
+        .px(10.0)
+        .gap(10.0)
+        .center_y()
+        .radius(k.radius.md)
+        .fill(if gen_selected {
+            ap.active_nav_bg
+        } else {
+            Color::TRANSPARENT
+        })
+        .child(
+            icon(&ICON_SERVER, 15.0)
+                .color(if gen_selected {
+                    ap.active_nav_fg
+                } else {
+                    k.c.icon_muted
+                })
+                .a11y_hidden(),
+        )
+        .child(
+            text("Generate & Host")
+                .font(if gen_selected {
+                    k.ty.ui_medium
+                } else {
+                    k.ty.ui
+                })
+                .color(if gen_selected {
+                    ap.active_nav_fg
+                } else {
+                    k.c.text_base
+                })
+                .grow(1.0),
+        )
+        .child(
+            row()
+                .h(18.0)
+                .px(5.0)
+                .radius(4.0)
+                .center()
+                .fill(if gen_selected {
+                    k.c.bg_accent.alpha(0.18)
+                } else {
+                    ap.badge_adjuster_bg
+                })
+                .child(
+                    text("SEED")
+                        .font(TextStyle {
+                            size: 9.5,
+                            weight: 600.0,
+                            line_height: 11.0,
+                            ..k.ty.mono
+                        })
+                        .color(if gen_selected {
+                            ap.active_nav_fg
+                        } else {
+                            ap.badge_adjuster_fg
+                        }),
+                ),
+        )
+        .on_press_tx(|st: &mut LauncherState, tx| {
+            st.open_generate_host(tx);
+        });
+    if !gen_selected {
+        gen_nav_btn = k.interactive(gen_nav_btn);
+    }
+
     let mut side = col()
         .key("sidebar")
         .w(224.0)
@@ -261,7 +338,15 @@ fn build_sidebar(s: &LauncherState, k: &Kit, ap: &ApColors) -> El {
         .child(header)
         .child(nav)
         .child(el().px(14.0).py(10.0).w_full().child(Divider::horizontal().build(k)))
-        .child(el().w_full().px(10.0).pb(8.0).child(options_nav_btn));
+        .child(
+            col()
+                .w_full()
+                .px(10.0)
+                .pb(8.0)
+                .gap(3.0)
+                .child(options_nav_btn)
+                .child(gen_nav_btn),
+        );
 
     // Failed World Loads alert button (visible when !failed_world_loads.is_empty())
     if !s.failed_world_loads.is_empty() {

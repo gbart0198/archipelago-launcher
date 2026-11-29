@@ -1,4 +1,5 @@
 pub mod cards;
+pub mod generate_host;
 pub mod modals;
 pub mod options_editor;
 pub mod state;
@@ -91,6 +92,44 @@ pub const SCENES: &[(&str, fn(&mut LauncherState))] = &[
         }
         s.options_editor.player_name_edit = rune::TextEdit::new("Zelda");
         s.options_editor.show_advanced = true;
+    }),
+    ("weights-editor", |s| {
+        *s = LauncherState::demo_fixture();
+        s.active_view = AppView::OptionsEditor;
+        s.select_options_game_inner("A Link to the Past");
+        if let Some(ref mut doc) = s.options_editor.document {
+            doc.player_name = "Link".into();
+            doc.set_value(
+                "mode",
+                crate::ap::options::OptionValue::Weighted(std::collections::BTreeMap::from([
+                    ("open".into(), 60),
+                    ("standard".into(), 40),
+                ])),
+            );
+        }
+        s.options_editor.player_name_edit = rune::TextEdit::new("Link");
+        s.open_weights_editor("mode");
+    }),
+    ("generate-host", |s| {
+        *s = LauncherState::demo_fixture();
+        s.active_view = AppView::GenerateHost;
+        s.generate_host.player_yamls = vec![
+            std::path::PathBuf::from("Players/Link.yaml"),
+            std::path::PathBuf::from("Players/Sora.yaml"),
+        ];
+        s.generate_host
+            .selected_yamls
+            .insert(std::path::PathBuf::from("Players/Link.yaml"));
+        s.generate_host
+            .selected_yamls
+            .insert(std::path::PathBuf::from("Players/Sora.yaml"));
+        s.generate_host.log_lines = vec![
+            "Archipelago (0.6.4) logging initialized".into(),
+            "Generating multiworld for 2 players...".into(),
+            "Creating final archive at output/AP_847291.zip".into(),
+        ];
+        s.generate_host.last_success = Some(true);
+        s.generate_host.last_output_zip = Some(std::path::PathBuf::from("output/AP_847291.zip"));
     }),
 ];
 
@@ -586,5 +625,121 @@ Kingdom Hearts 2:
             doc.values["final_form_forced"].value,
             crate::ap::options::OptionValue::Bool(false)
         );
+    }
+
+    #[test]
+    fn weights_editor_modal_edits_weights_and_exports_weighted_yaml() {
+        let clip = rune::clipboard::memory();
+        let mut rt = make_runtime(LauncherState::demo_fixture());
+        rt.use_clipboard(&clip);
+        click(&mut rt, "nav-options-editor");
+        assert_eq!(rt.state.active_view, AppView::OptionsEditor);
+
+        // Set player name
+        rt.state.options_editor.player_name_edit = rune::TextEdit::new("WeightedP1");
+        if let Some(ref mut doc) = rt.state.options_editor.document {
+            doc.player_name = "WeightedP1".into();
+        }
+        rt.frame(1.0 / 60.0);
+
+        // Open weights editor for 'mode'
+        click(&mut rt, "opt-weights-mode");
+        assert_eq!(rt.state.open_modal, Some(ModalKind::OptionWeightsEditor));
+        assert!(rt.find("weights-apply-btn").is_some());
+
+        // Set two positive weights and apply
+        rt.state.weights_set("open", 60);
+        rt.state.weights_set("standard", 40);
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "weights-apply-btn");
+        assert!(rt.state.open_modal.is_none());
+
+        // Copy YAML and confirm weighted mapping is exported
+        click(&mut rt, "opt-copy-btn");
+        let copied = clip.text().expect("YAML should be copied");
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&copied).unwrap();
+        assert_eq!(
+            parsed["A Link to the Past"]["mode"]["open"].as_u64(),
+            Some(60)
+        );
+        assert_eq!(
+            parsed["A Link to the Past"]["mode"]["standard"].as_u64(),
+            Some(40)
+        );
+    }
+
+    #[test]
+    fn yaml_validation_modal_shows_static_checks_and_runs_test_roll() {
+        let mut rt = make_runtime(LauncherState::demo_fixture());
+        click(&mut rt, "nav-options-editor");
+        assert_eq!(rt.state.active_view, AppView::OptionsEditor);
+
+        // With empty player name, static validation reports an error
+        click(&mut rt, "opt-validate-btn");
+        assert_eq!(rt.state.open_modal, Some(ModalKind::YamlValidation));
+        assert!(rt.find("val-static-issues").is_some());
+        click(&mut rt, "val-close-btn");
+        assert!(rt.state.open_modal.is_none());
+
+        // With valid player name, static checks pass and test roll succeeds
+        rt.state.options_editor.player_name_edit = rune::TextEdit::new("ValidHero");
+        if let Some(ref mut doc) = rt.state.options_editor.document {
+            doc.player_name = "ValidHero".into();
+        }
+        rt.frame(1.0 / 60.0);
+
+        click(&mut rt, "opt-validate-btn");
+        assert!(rt.find("val-static-ok").is_some());
+        let btn_pos = rt.find("val-test-roll-btn");
+        let close_pos = rt.find("val-close-btn");
+        click(&mut rt, "val-test-roll-btn");
+        assert!(
+            rt.find("val-roll-result").is_some(),
+            "btn={btn_pos:?} close={close_pos:?} open={:?} roll_result={:?}",
+            rt.state.open_modal,
+            rt.state.yaml_validation.roll_result,
+        );
+        assert!(
+            rt.state
+                .test_launched
+                .iter()
+                .any(|(name, _)| name == "ValidateYAML")
+        );
+    }
+
+    #[test]
+    fn generate_host_view_selects_yamls_generates_and_hosts_zip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let players_dir = tmp.path().join("Players");
+        std::fs::create_dir_all(&players_dir).unwrap();
+        std::fs::write(players_dir.join("Link.yaml"), "name: Link\n").unwrap();
+        std::fs::write(players_dir.join("Sora.yaml"), "name: Sora\n").unwrap();
+
+        let mut st = LauncherState::demo_fixture();
+        if let Some(ref mut install) = st.ap_install {
+            install.user_path = tmp.path().to_path_buf();
+        }
+        let mut rt = make_runtime(st);
+
+        click(&mut rt, "nav-generate-host");
+        assert_eq!(rt.state.active_view, AppView::GenerateHost);
+        assert_eq!(rt.state.generate_host.player_yamls.len(), 2);
+        assert_eq!(rt.state.generate_host.selected_yamls.len(), 2);
+
+        // Toggle off one YAML, toggle Race mode, then click Generate
+        click(&mut rt, "gh-yaml-toggle-0");
+        assert_eq!(rt.state.generate_host.selected_yamls.len(), 1);
+        click(&mut rt, "gh-race-switch");
+        assert!(rt.state.generate_host.race);
+
+        click(&mut rt, "gh-generate-btn");
+        assert!(rt.find("gh-result-success").is_some());
+        assert!(rt.find("gh-host-generated-btn").is_some());
+
+        // Host locally
+        click(&mut rt, "gh-host-generated-btn");
+        assert!(rt.state.test_launched.iter().any(|(name, args)| {
+            name == "Host" && args.iter().any(|a| a.ends_with("AP_123456.zip"))
+        }));
     }
 }

@@ -4,6 +4,7 @@ pub mod bridge;
 pub mod cache;
 pub mod discovery;
 pub mod fingerprint;
+pub mod generate;
 pub mod launch;
 pub mod options;
 pub mod persistence;
